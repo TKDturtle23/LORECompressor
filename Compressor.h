@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <vector>
 #include <filesystem>
+#include <string>
 
 class Compressor {
 public:
@@ -15,6 +16,12 @@ public:
 
     static std::vector<uint8_t> decompress(const std::vector<uint8_t>& input,
                                     bool multithreaded = false);
+
+    static void compress_file_stream(const std::filesystem::path& input,
+                                     const std::filesystem::path& output,
+                                     bool multithreaded = false);
+    static void decompress_file_stream(const std::filesystem::path& input,
+                                       const std::filesystem::path& output);
 
 
 };

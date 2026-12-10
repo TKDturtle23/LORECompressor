@@ -133,6 +133,11 @@ int main(int argc, char* argv[]) {
 
     try {
         if (mode == "compress") {
+            if (fs::is_regular_file(input)) {
+                Compressor::compress_file_stream(input, output, multithread);
+                std::cout << "Compression complete: " << output << "\n";
+                return 0;
+            }
             std::vector<uint8_t> to_compress;
             if (fs::is_directory(input)) {
                 to_compress = pack_folder(input);
@@ -157,6 +162,18 @@ int main(int argc, char* argv[]) {
             std::cout << "Compression complete: " << output << "\n";
 
         } else if (mode == "decompress") {
+            std::ifstream probe(input, std::ios::binary);
+            probe.seekg(15);
+            char chunk_magic[4]{};
+            probe.read(chunk_magic, 4);
+            probe.seekg(6);
+            char probe_type_flag{};
+            probe.read(&probe_type_flag, 1);
+            if (probe_type_flag == 0 && std::string(chunk_magic, 4) == "CHN2") {
+                Compressor::decompress_file_stream(input, output);
+                std::cout << "Decompression complete: File restored at " << output << "\n";
+                return 0;
+            }
             auto lore_bytes = read_all_bytes(input.string());
 
             if (lore_bytes.size() < 11 ||
