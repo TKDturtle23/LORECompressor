@@ -272,89 +272,263 @@ std::vector<uint8_t> Compressor::decompress(const std::vector<uint8_t>& input,
     return uncompressed_bytes;
 }
 
-void Compressor::compress_file_stream(const std::filesystem::path& input_path,
-                                      const std::filesystem::path& output_path,
-                                      bool multithreaded)
+
+void Compressor::compress_file_stream(
+    const std::filesystem::path& input_path,
+    const std::filesystem::path& output_path,
+    bool multithreaded,
+    uint8_t type_flag)
 {
     std::ifstream in(input_path, std::ios::binary | std::ios::ate);
-    if (!in) throw std::runtime_error("Cannot open input file: " + input_path.string());
+
+    if (!in)
+        throw std::runtime_error("Cannot open input file: " + input_path.string());
+
     const uint64_t input_size = static_cast<uint64_t>(in.tellg());
     in.seekg(0);
 
-    std::ofstream out(output_path, std::ios::binary);
-    if (!out) throw std::runtime_error("Cannot open output file: " + output_path.string());
+    std::ofstream out(output_path, std::ios::binary | std::ios::trunc);
 
-    // LORE header: magic, version, regular-file flag, uncompressed size.
-    const uint8_t header[] = {'L','O','R','E',1,0,0};
+    if (!out)
+        throw std::runtime_error("Cannot open output file: " + output_path.string());
+
+    // LORE header.
+    const uint8_t header[] = {
+        'L', 'O', 'R', 'E',
+        1, 0,
+        type_flag
+    };
+
     out.write(reinterpret_cast<const char*>(header), sizeof(header));
+
     std::vector<uint8_t> size_bytes;
     BigEndian::write64(size_bytes, input_size);
+
     out.write(reinterpret_cast<const char*>(size_bytes.data()), 8);
 
-    constexpr size_t CHUNK = 32ULL * 1024 * 1024;
-    std::vector<uint8_t> chunk(CHUNK);
-    std::vector<uint8_t> archive_header({'C','H','N','2'});
-    BigEndian::write64(archive_header, input_size);
-    BigEndian::write64(archive_header, 0); // patched after streaming
-    out.write(reinterpret_cast<const char*>(archive_header.data()), 20);
-    const std::streampos block_count_pos = 7 + 8 + 4 + 8;
+    // CHN2 header.
+    const uint8_t magic[] = {'C', 'H', 'N', '2'};
+    out.write(reinterpret_cast<const char*>(magic), 4);
+
+    std::vector<uint8_t> chn_header;
+    BigEndian::write64(chn_header, input_size);
+    BigEndian::write64(chn_header, 0);
+
+    out.write(reinterpret_cast<const char*>(chn_header.data()), 16);
+
+    // Block count is located at offset 27 in the archive.
+    constexpr std::streamoff BLOCK_COUNT_OFFSET = 27;
+
+    constexpr size_t CHUNK_SIZE = 32ULL * 1024 * 1024;
+
+    std::vector<uint8_t> chunk(CHUNK_SIZE);
+
     uint64_t block_count = 0;
 
     while (in) {
-        in.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
-        const auto count = static_cast<size_t>(in.gcount());
-        if (!count) break;
+        in.read(
+            reinterpret_cast<char*>(chunk.data()),
+            static_cast<std::streamsize>(chunk.size())
+        );
+
+        const size_t count = static_cast<size_t>(in.gcount());
+
+        if (count == 0)
+            break;
+
         chunk.resize(count);
+
+        // Compress this chunk.
         auto encoded = compress(chunk, multithreaded);
-        // Skip CHN2 magic, total size, and one-block count; copy its block record.
-        if (encoded.size() < 20) throw std::runtime_error("Internal chunk encoding failure");
-        out.write(reinterpret_cast<const char*>(encoded.data() + 20),
-                  static_cast<std::streamsize>(encoded.size() - 20));
-        ++block_count;
-        chunk.resize(CHUNK);
+
+        if (encoded.size() < 20)
+            throw std::runtime_error("Invalid internal CHN2 encoding");
+
+        // Read the actual number of records generated.
+        size_t index = 12;
+        const uint64_t records = BigEndian::read64(encoded, index);
+
+        // Append records, excluding the internal CHN2 header.
+        out.write(
+            reinterpret_cast<const char*>(encoded.data() + 20),
+            static_cast<std::streamsize>(encoded.size() - 20)
+        );
+
+        if (!out)
+            throw std::runtime_error("Failed writing compressed data");
+
+        block_count += records;
+
+        chunk.resize(CHUNK_SIZE);
     }
 
-    out.seekp(block_count_pos);
+    if (!in.eof())
+        throw std::runtime_error("Failed reading input file");
+
+    // Patch total block count.
+    out.seekp(BLOCK_COUNT_OFFSET);
+
     std::vector<uint8_t> count_bytes;
     BigEndian::write64(count_bytes, block_count);
-    out.write(reinterpret_cast<const char*>(count_bytes.data()), 8);
-    if (!out) throw std::runtime_error("Failed writing streamed archive");
+
+    out.write(
+        reinterpret_cast<const char*>(count_bytes.data()),
+        8
+    );
+
+    out.flush();
+
+    if (!out)
+        throw std::runtime_error("Failed finalizing archive");
+
+    std::cout << "Compressed " << input_size
+              << " bytes into " << block_count
+              << " blocks.\n";
 }
 
-void Compressor::decompress_file_stream(const std::filesystem::path& input_path,
-                                        const std::filesystem::path& output_path)
+
+
+void Compressor::decompress_file_stream(
+    const std::filesystem::path& input_path,
+    const std::filesystem::path& output_path,
+    bool multithreaded)
 {
     std::ifstream in(input_path, std::ios::binary);
-    if (!in) throw std::runtime_error("Cannot open archive: " + input_path.string());
-    std::array<uint8_t, 35> header{};
-    in.read(reinterpret_cast<char*>(header.data()), header.size());
-    if (in.gcount() != static_cast<std::streamsize>(header.size()) ||
-        std::string(header.begin(), header.begin() + 4) != "LORE" ||
-        std::string(header.begin() + 15, header.begin() + 19) != "CHN2")
-        throw std::runtime_error("Unsupported or corrupt streamed archive");
 
-    std::ofstream out(output_path, std::ios::binary);
-    if (!out) throw std::runtime_error("Cannot open output file: " + output_path.string());
+    if (!in)
+        throw std::runtime_error("Cannot open archive: " + input_path.string());
+
+    // Read LORE + CHN2 headers.
+    std::array<uint8_t, 35> header{};
+
+    in.read(
+        reinterpret_cast<char*>(header.data()),
+        static_cast<std::streamsize>(header.size())
+    );
+
+    if (in.gcount() != static_cast<std::streamsize>(header.size()))
+        throw std::runtime_error("Truncated archive header");
+
+    if (std::string(header.begin(), header.begin() + 4) != "LORE" ||
+        std::string(header.begin() + 15, header.begin() + 19) != "CHN2")
+        throw std::runtime_error("Unsupported archive format");
+
+    // Original uncompressed size.
+    uint64_t expected_size = 0;
+
+    for (int i = 0; i < 8; ++i)
+        expected_size = (expected_size << 8) | header[7 + i];
+
+    // Number of compressed records.
     uint64_t block_count = 0;
-    for (int i = 0; i < 8; ++i) block_count = (block_count << 8) | header[27 + i];
+
+    for (int i = 0; i < 8; ++i)
+        block_count = (block_count << 8) | header[27 + i];
+
+    std::ofstream out(
+        output_path,
+        std::ios::binary | std::ios::trunc
+    );
+
+    if (!out)
+        throw std::runtime_error("Cannot create output file");
+
+    uint64_t total_written = 0;
 
     for (uint64_t block = 0; block < block_count; ++block) {
+        // Read record header.
         std::array<uint8_t, 24> record{};
-        in.read(reinterpret_cast<char*>(record.data()), record.size());
-        if (in.gcount() != static_cast<std::streamsize>(record.size())) throw std::runtime_error("Truncated chunk record");
-        uint64_t plain_size = 0, bit_count = 0, data_size = 0;
-        for (int i = 0; i < 8; ++i) plain_size = (plain_size << 8) | record[i];
-        for (int i = 0; i < 8; ++i) bit_count = (bit_count << 8) | record[8 + i];
-        for (int i = 0; i < 8; ++i) data_size = (data_size << 8) | record[16 + i];
-        std::vector<uint8_t> one;
-        one.insert(one.end(), {'C','H','N','2'});
-        BigEndian::write64(one, plain_size);
-        BigEndian::write64(one, 1);
-        one.resize(20 + 24 + 256 + data_size);
-        std::copy(record.begin(), record.end(), one.begin() + 20);
-        in.read(reinterpret_cast<char*>(one.data() + 20 + 24), 256 + data_size);
-        if (!in) throw std::runtime_error("Truncated chunk data");
-        auto decoded = decompress(one, false);
-        out.write(reinterpret_cast<const char*>(decoded.data()), static_cast<std::streamsize>(decoded.size()));
+
+        in.read(
+            reinterpret_cast<char*>(record.data()),
+            static_cast<std::streamsize>(record.size())
+        );
+
+        if (in.gcount() != static_cast<std::streamsize>(record.size()))
+            throw std::runtime_error("Truncated chunk record");
+
+        uint64_t plain_size = 0;
+        uint64_t bit_count = 0;
+        uint64_t data_size = 0;
+
+        for (int i = 0; i < 8; ++i) {
+            plain_size = (plain_size << 8) | record[i];
+            bit_count = (bit_count << 8) | record[8 + i];
+            data_size = (data_size << 8) | record[16 + i];
+        }
+
+        // Basic sanity checks.
+        if (plain_size > 256ULL * 1024 * 1024 ||
+            data_size > 256ULL * 1024 * 1024)
+            throw std::runtime_error("Invalid chunk size");
+
+        // Read Huffman code lengths.
+        std::vector<uint8_t> lengths(256);
+
+        in.read(
+            reinterpret_cast<char*>(lengths.data()),
+            256
+        );
+
+        if (!in)
+            throw std::runtime_error("Truncated Huffman table");
+
+        // Read compressed Huffman data.
+        std::vector<uint8_t> data(static_cast<size_t>(data_size));
+
+        in.read(
+            reinterpret_cast<char*>(data.data()),
+            static_cast<std::streamsize>(data.size())
+        );
+
+        if (!in)
+            throw std::runtime_error("Truncated Huffman data");
+
+        // Huffman decoding.
+        auto rle = Huffman::decode(
+            Huffman::Encoded(lengths, bit_count, data),
+            static_cast<size_t>(plain_size)
+        );
+
+        // Reverse compression pipeline.
+        auto mtf = mtf_decode(rle);
+
+        if (mtf.size() < 8)
+            throw std::runtime_error("Invalid MTF block");
+
+        const uint64_t primary_index = BigEndian::peek64(mtf, 0);
+
+        std::vector<uint8_t> transformed(
+            mtf.begin() + 8,
+            mtf.end()
+        );
+
+        auto decoded = bwt_inverse(transformed, primary_index);
+
+        // Write immediately.
+        out.write(
+            reinterpret_cast<const char*>(decoded.data()),
+            static_cast<std::streamsize>(decoded.size())
+        );
+
+        if (!out)
+            throw std::runtime_error("Failed writing decompressed data");
+
+        total_written += decoded.size();
+
+        if (total_written > expected_size)
+            throw std::runtime_error("Decompressed size exceeds expected size");
     }
+
+    if (total_written != expected_size)
+        throw std::runtime_error("Decompressed size mismatch");
+
+    out.flush();
+
+    if (!out)
+        throw std::runtime_error("Failed finalizing decompressed file");
+
+    std::cout << "Decompressed " << total_written
+              << " bytes from " << block_count
+              << " blocks.\n";
 }

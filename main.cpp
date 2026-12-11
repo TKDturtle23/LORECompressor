@@ -59,148 +59,355 @@ uint64_t read_u64(const std::vector<uint8_t>& v, size_t& i) {
  * file_data_length uint64_t
  * data             uint8_t[file_data_length]
  **/
-std::vector<uint8_t> pack_folder(const fs::path& root) {
-    std::vector<uint8_t> out;
 
-    // Recursively iterate through all files in the folder
+void pack_folder(const fs::path& root, std::ostream& out) {
+    constexpr size_t BUFFER_SIZE = 1024 * 1024 * 1024; // 1 GiB
+
+    std::vector<uint8_t> buffer(BUFFER_SIZE);
+
     for (const auto& entry : fs::recursive_directory_iterator(root)) {
-        if (!entry.is_regular_file()) continue;
+        if (!entry.is_regular_file())
+            continue;
 
-        // Compute the relative path to preserve folder structure
         fs::path rel_path = fs::relative(entry.path(), root);
         std::string rel_utf8 = rel_path.generic_string();
 
-        // Read the file contents
-        auto data = read_all_bytes(entry.path());
+        std::cout << "Packing file: " << entry.path() << '\n';
 
-        // Write the length of the relative path (4 bytes)
-        write_u32(out, static_cast<uint32_t>(rel_utf8.size()));
+        // Write relative path length (big-endian uint32).
+        uint32_t path_length = static_cast<uint32_t>(rel_utf8.size());
 
-        // Write the relative path itself
-        out.insert(out.end(), rel_utf8.begin(), rel_utf8.end());
+        uint8_t path_header[4] = {
+            static_cast<uint8_t>(path_length >> 24),
+            static_cast<uint8_t>(path_length >> 16),
+            static_cast<uint8_t>(path_length >> 8),
+            static_cast<uint8_t>(path_length)
+        };
 
-        // Write the length of the file data (8 bytes)
-        write_u64(out, static_cast<uint64_t>(data.size()));
+        out.write(reinterpret_cast<const char*>(path_header), 4);
+        out.write(rel_utf8.data(), static_cast<std::streamsize>(rel_utf8.size()));
 
-        // Write the file data
-        out.insert(out.end(), data.begin(), data.end());
+        // Get file size.
+        uint64_t file_size = fs::file_size(entry.path());
+
+        uint8_t size_header[8];
+
+        for (int i = 7; i >= 0; --i) {
+            size_header[7 - i] =
+                static_cast<uint8_t>(file_size >> (i * 8));
+        }
+
+        out.write(reinterpret_cast<const char*>(size_header), 8);
+
+        // Stream file contents.
+        std::ifstream file(entry.path(), std::ios::binary);
+
+        if (!file)
+            throw std::runtime_error(
+                "Cannot open file: " + entry.path().string()
+            );
+
+        while (file) {
+            file.read(
+                reinterpret_cast<char*>(buffer.data()),
+                static_cast<std::streamsize>(buffer.size())
+            );
+
+            std::streamsize bytes_read = file.gcount();
+
+            if (bytes_read > 0) {
+                out.write(
+                    reinterpret_cast<const char*>(buffer.data()),
+                    bytes_read
+                );
+            }
+        }
+
+        if (!file.eof())
+            throw std::runtime_error(
+                "Error reading file: " + entry.path().string()
+            );
+
+        if (!out)
+            throw std::runtime_error("Error writing packed folder");
     }
-
-    return out;
 }
 
-void unpack_to_folder(const std::vector<uint8_t>& bytes, const fs::path& out_root) {
-    size_t i = 0;
 
-    while (i < bytes.size()) {
-        // Read the length of the relative path
-        uint32_t path_len = read_u32(bytes, i);
+void unpack_to_folder(
+    std::istream& in,
+    const std::filesystem::path& out_root)
+{
+    constexpr size_t BUFFER_SIZE = 1024 * 1024 * 1024;
 
-        // Read the relative path
-        std::string rel_path(bytes.begin() + i, bytes.begin() + i + path_len);
-        i += path_len;
+    std::vector<uint8_t> buffer(BUFFER_SIZE);
 
-        // Read the file size
-        uint64_t file_size = read_u64(bytes, i);
+    fs::create_directories(out_root);
 
-        // Read the file data
-        std::vector<uint8_t> file_bytes(bytes.begin() + i, bytes.begin() + i + file_size);
-        i += file_size;
+    while (true) {
+        // A clean EOF is valid only between entries.
+        if (in.peek() == std::char_traits<char>::eof()) {
+            if (in.eof())
+                break;
 
-        // Construct the full path and create directories if needed
-        fs::path full_path = out_root / fs::path(rel_path);
+            throw std::runtime_error("Error reading folder archive");
+        }
+
+        // Read path length.
+        uint8_t path_header[4];
+
+        in.read(reinterpret_cast<char*>(path_header), 4);
+
+        if (!in)
+            throw std::runtime_error("Truncated path header");
+
+        uint32_t path_length =
+            (uint32_t(path_header[0]) << 24) |
+            (uint32_t(path_header[1]) << 16) |
+            (uint32_t(path_header[2]) << 8) |
+            uint32_t(path_header[3]);
+
+        if (path_length == 0 || path_length > 1024 * 1024)
+            throw std::runtime_error("Invalid path length");
+
+        // Read relative path.
+        std::string relative_path(path_length, '\0');
+
+        in.read(
+            relative_path.data(),
+            static_cast<std::streamsize>(path_length)
+        );
+
+        if (!in)
+            throw std::runtime_error("Truncated folder path");
+
+        fs::path rel(relative_path);
+
+        // Prevent absolute paths and directory traversal.
+        if (rel.is_absolute() || rel.has_root_name() ||
+            rel.has_root_directory())
+            throw std::runtime_error("Invalid archive path");
+
+        for (const auto& component : rel) {
+            if (component == "..")
+                throw std::runtime_error("Archive path traversal detected");
+        }
+
+        // Read file size.
+        uint8_t size_header[8];
+
+        in.read(reinterpret_cast<char*>(size_header), 8);
+
+        if (!in)
+            throw std::runtime_error("Truncated file size");
+
+        uint64_t file_size = 0;
+
+        for (uint8_t byte : size_header)
+            file_size = (file_size << 8) | byte;
+
+        fs::path full_path = out_root / rel;
+
         fs::create_directories(full_path.parent_path());
 
-        // Write the file data to disk
-        std::ofstream f(full_path, std::ios::binary);
-        f.write(reinterpret_cast<const char*>(file_bytes.data()), file_bytes.size());
+        std::ofstream file(
+            full_path,
+            std::ios::binary | std::ios::trunc
+        );
+
+        if (!file)
+            throw std::runtime_error(
+                "Cannot create file: " + full_path.string()
+            );
+
+        std::cout << "Extracting: " << relative_path << '\n';
+
+        // Copy file contents directly to disk.
+        uint64_t remaining = file_size;
+
+        while (remaining > 0) {
+            const size_t amount = static_cast<size_t>(
+                std::min<uint64_t>(remaining, buffer.size())
+            );
+
+            in.read(
+                reinterpret_cast<char*>(buffer.data()),
+                static_cast<std::streamsize>(amount)
+            );
+
+            if (in.gcount() != static_cast<std::streamsize>(amount))
+                throw std::runtime_error("Truncated file contents");
+
+            file.write(
+                reinterpret_cast<const char*>(buffer.data()),
+                static_cast<std::streamsize>(amount)
+            );
+
+            if (!file)
+                throw std::runtime_error("Failed writing extracted file");
+
+            remaining -= amount;
+        }
     }
 }
 
 // --- main ---
+
 int main(int argc, char* argv[]) {
     if (argc < 4) {
-        std::cout << "Usage:\n"
-                  << argv[0] << " <compress|decompress> <input path> <output path> [--no-mt]\n";
+        std::cout
+            << "Usage:\n"
+            << argv[0]
+            << " <compress|decompress> <input> <output> [--no-mt]\n";
+
         return 1;
     }
 
-    std::string mode = argv[1];
-    fs::path input(argv[2]);
-    fs::path output(argv[3]);
-    bool multithread = true;
-    if (argc > 4 && std::string(argv[4]) == "--no-mt") multithread = false;
+    const std::string mode = argv[1];
+
+    const fs::path input = argv[2];
+    const fs::path output = argv[3];
+
+    bool multithreaded = true;
+
+    if (argc > 4 && std::string(argv[4]) == "--no-mt")
+        multithreaded = false;
+
+    // Temporary files are placed beside the output.
+    fs::path temp = output;
+    temp += ".euclase_tmp";
 
     try {
         if (mode == "compress") {
             if (fs::is_regular_file(input)) {
-                Compressor::compress_file_stream(input, output, multithread);
-                std::cout << "Compression complete: " << output << "\n";
-                return 0;
+                Compressor::compress_file_stream(
+                    input,
+                    output,
+                    multithreaded,
+                    0
+                );
             }
-            std::vector<uint8_t> to_compress;
-            if (fs::is_directory(input)) {
-                to_compress = pack_folder(input);
-            } else {
-                to_compress = read_all_bytes(input);
+            else if (fs::is_directory(input)) {
+                try {
+                    {
+                        std::ofstream packed(
+                            temp,
+                            std::ios::binary | std::ios::trunc
+                        );
+
+                        if (!packed)
+                            throw std::runtime_error(
+                                "Cannot create temporary folder archive"
+                            );
+
+                        pack_folder(input, packed);
+
+                        packed.flush();
+
+                        if (!packed)
+                            throw std::runtime_error(
+                                "Failed packing folder"
+                            );
+                    }
+
+                    Compressor::compress_file_stream(
+                        temp,
+                        output,
+                        multithreaded,
+                        1
+                    );
+
+                    fs::remove(temp);
+                }
+                catch (...) {
+                    std::error_code ec;
+                    fs::remove(temp, ec);
+                    throw;
+                }
+            }
+            else {
+                throw std::runtime_error("Invalid input path");
             }
 
-            auto compressed = Compressor::compress(to_compress, multithread);
-
-            // LORE header
-            std::vector<uint8_t> file;
-            // LORE header
-            file.push_back('L'); file.push_back('O'); file.push_back('R'); file.push_back('E');
-            file.push_back(1); // major
-            file.push_back(0); // minor
-            file.push_back(fs::is_directory(input) ? 1 : 0); // type: folder=1, file=0
-            BigEndian::write64(file, to_compress.size());
-            file.insert(file.end(), compressed.begin(), compressed.end());
-
-            write_file_bytes(output.string(), file);
-
-            std::cout << "Compression complete: " << output << "\n";
-
-        } else if (mode == "decompress") {
+            std::cout << "Compression complete: "
+                      << output << '\n';
+        }
+        else if (mode == "decompress") {
+            // Inspect archive type.
             std::ifstream probe(input, std::ios::binary);
-            probe.seekg(15);
-            char chunk_magic[4]{};
-            probe.read(chunk_magic, 4);
-            probe.seekg(6);
-            char probe_type_flag{};
-            probe.read(&probe_type_flag, 1);
-            if (probe_type_flag == 0 && std::string(chunk_magic, 4) == "CHN2") {
-                Compressor::decompress_file_stream(input, output);
-                std::cout << "Decompression complete: File restored at " << output << "\n";
-                return 0;
-            }
-            auto lore_bytes = read_all_bytes(input.string());
 
-            if (lore_bytes.size() < 11 ||
-                lore_bytes[0] != 'L' || lore_bytes[1] != 'O' || lore_bytes[2] != 'R' || lore_bytes[3] != 'E')
-                throw std::runtime_error("Invalid LORE file");
+            if (!probe)
+                throw std::runtime_error("Cannot open archive");
 
-            size_t index = 6; // skip 'LORE' + version
-            uint8_t type_flag = lore_bytes[index++]; // 0=file, 1=folder
-            uint64_t uncompressed_size = BigEndian::read64(lore_bytes, index);
+            uint8_t header[35]{};
 
-            std::vector<uint8_t> compressed(lore_bytes.begin() + index, lore_bytes.end());
-            auto decompressed = Compressor::decompress(compressed, multithread);
+            probe.read(
+                reinterpret_cast<char*>(header),
+                sizeof(header)
+            );
 
-            if (type_flag == 1) {
-                unpack_to_folder(decompressed, output);
-                std::cout << "Decompression complete. Folder restored at " << output << "\n";
-            } else {
-                write_file_bytes(output.string(), decompressed);
-                std::cout << "Decompression complete. File restored at " << output << "\n";
+            if (probe.gcount() != sizeof(header))
+                throw std::runtime_error("Invalid or truncated archive");
+
+            if (std::string(
+                    reinterpret_cast<char*>(header), 4) != "LORE" ||
+                std::string(
+                    reinterpret_cast<char*>(header + 15), 4) != "CHN2")
+            {
+                throw std::runtime_error("Unsupported archive format");
             }
 
-        } else {
+            const uint8_t type_flag = header[6];
+
+            probe.close();
+
+            if (type_flag == 0) {
+                Compressor::decompress_file_stream(
+                    input,
+                    output,
+                    multithreaded
+                );
+            }
+            else if (type_flag == 1) {
+                try {
+                    Compressor::decompress_file_stream(
+                        input,
+                        temp,
+                        multithreaded
+                    );
+
+                    std::ifstream packed(temp, std::ios::binary);
+
+                    if (!packed)
+                        throw std::runtime_error(
+                            "Cannot open temporary folder data"
+                        );
+
+                    unpack_to_folder(packed, output);
+
+                    packed.close();
+
+                    fs::remove(temp);
+                }
+                catch (...) {
+                    std::error_code ec;
+                    fs::remove(temp, ec);
+                    throw;
+                }
+            }
+            else {
+                throw std::runtime_error("Unknown archive type");
+            }
+
+            std::cout << "Decompression complete: "
+                      << output << '\n';
+        }
+        else {
             throw std::runtime_error("Unknown mode: " + mode);
         }
-
-    } catch (const std::exception& e) {
-        std::cerr << "Error: " << e.what() << "\n";
+    }
+    catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << '\n';
         return 1;
     }
 

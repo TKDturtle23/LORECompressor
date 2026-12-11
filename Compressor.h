@@ -22,7 +22,18 @@ public:
                                      bool multithreaded = false);
     static void decompress_file_stream(const std::filesystem::path& input,
                                        const std::filesystem::path& output);
+    static void compress_file_stream(
+        const std::filesystem::path& input,
+        const std::filesystem::path& output,
+        bool multithreaded = false,
+        uint8_t type_flag = 0
+    );
 
+    static void decompress_file_stream(
+        const std::filesystem::path& input,
+        const std::filesystem::path& output,
+        bool multithreaded = false
+    );
 
 };
 
